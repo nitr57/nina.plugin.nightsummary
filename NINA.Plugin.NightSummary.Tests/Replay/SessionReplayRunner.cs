@@ -26,6 +26,11 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
         private readonly SessionRecording _recording;
         private readonly string _dbPath;
         private readonly string _settingsPath;
+        // Keeps dashboard report HTML out of the developer's real
+        // %LOCALAPPDATA%\NINA\NightSummary\reports. SaveReportForDashboardAsync runs
+        // unconditionally and consults no setting, so without this seam every test run
+        // litters the live folder.
+        private readonly string _reportsDir;
 
         private readonly MockImageSaveMediator _imageSaveMediator = new();
         private readonly MockProfileService _profileService = new();
@@ -36,6 +41,12 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
         private readonly MockSequenceMediator _sequenceMediator = new();
 
         private SessionService _service;
+        // Redirects SettingsManager.Instance.Current to the isolated test settings
+        // (with all delivery channels disabled) for the lifetime of this runner.
+        // Without this, SessionService reads the production settings.json on the host
+        // and will actually fire emails + Discord with real credentials when EndSession
+        // triggers GenerateAndSendAsync.
+        private readonly IDisposable _settingsOverride;
 
         private static readonly JsonSerializerOptions _jsonOptions = new() {
             PropertyNameCaseInsensitive = true,
@@ -49,6 +60,7 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
 
             _dbPath = Path.Combine(Path.GetTempPath(), $"ns_replay_{Guid.NewGuid():N}.sqlite");
             _settingsPath = Path.Combine(Path.GetTempPath(), $"ns_replay_settings_{Guid.NewGuid():N}.json");
+            _reportsDir   = Path.Combine(Path.GetTempPath(), $"ns_replay_reports_{Guid.NewGuid():N}");
 
             // Configure mocks from initial state
             ConfigureMocksFromInitialState(_recording.InitialState);
@@ -59,12 +71,19 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
             // Initialize settings with defaults
             var settingsMgr = new SettingsManager(_settingsPath, attemptMigration: false);
             settingsMgr.Load();
-            // Disable all delivery channels by default — tests opt in as needed
+            // Disable all delivery channels by default — tests opt in as needed.
+            // CRITICAL: SessionService reads from SettingsManager.Instance.Current
+            // (the static singleton), not from this isolated manager. Redirect the
+            // singleton below via UseInstanceForTesting so these disabled flags
+            // are actually what SessionService sees when EndSession fires
+            // GenerateAndSendAsync — otherwise the test host's real settings.json
+            // is read and real emails/Discord messages are sent.
             settingsMgr.Current.SaveReportLocally = false;
             settingsMgr.Current.EmailEnabled = false;
             settingsMgr.Current.DiscordEnabled = false;
             settingsMgr.Current.PushoverEnabled = false;
             settingsMgr.Save();
+            _settingsOverride = SettingsManager.UseInstanceForTesting(settingsMgr);
         }
 
         /// <summary>
@@ -119,7 +138,8 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
                 null, // weatherDataMediator
                 null, // switchMediator
                 null, // messageBroker — not needed for replay
-                _dbPath);
+                _dbPath,
+                reportsDirectory: _reportsDir);
 
             // Set clock to the first event timestamp (or recordedAt) for session start
             var sessionStartTime = _recording.Events.Count > 0
@@ -227,9 +247,23 @@ namespace NINA.Plugin.NightSummary.Tests.Replay {
         }
 
         public void Dispose() {
+            // Drain any in-flight report-generation tasks BEFORE releasing the settings
+            // override. EndSession kicks off report generation on Task.Run; if Dispose
+            // runs before that task reads SettingsManager.Instance.Current.EmailEnabled
+            // (which is the gate that short-circuits real sends), the override will be
+            // gone and the task will see the production singleton → real email/Discord
+            // send. 10s is generous: the only work in-flight is local HTML generation
+            // since senders are disabled by config.
+            try {
+                _service?.WaitForPendingReportsAsync(TimeSpan.FromSeconds(10))
+                         .GetAwaiter().GetResult();
+            } catch { /* individual tasks log their own errors */ }
+
+            _settingsOverride?.Dispose();
             Clock.Reset();
             try { if (File.Exists(_dbPath)) File.Delete(_dbPath); } catch { }
             try { if (File.Exists(_settingsPath)) File.Delete(_settingsPath); } catch { }
+            try { if (Directory.Exists(_reportsDir)) Directory.Delete(_reportsDir, true); } catch { }
         }
     }
 }

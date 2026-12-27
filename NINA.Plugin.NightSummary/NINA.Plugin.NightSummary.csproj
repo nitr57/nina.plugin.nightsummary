@@ -9,7 +9,7 @@
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/*.xaml.cs;**/*.xaml</DefaultItemExcludes>
     <!-- Major.Minor.Patch set here; build number auto-computed from git commit count -->
-    <VersionPrefix>3.1.0</VersionPrefix>
+    <VersionPrefix>3.3.3</VersionPrefix>
   </PropertyGroup>
 
   <!-- Auto-compute build number from git commit count and generate version file -->
@@ -46,14 +46,11 @@
     <Folder Include="MyPluginDockables\" />
   </ItemGroup>
 
-  <ItemGroup>
-    <!-- plugin-icon.png stays embedded in the plugin assembly because ReportGenerator embeds it
-         into HTML reports. The dashboard classlib also embeds its own copy for the favicon
-         endpoint (separate assembly, separate resource lookup). -->
-    <EmbeddedResource Include="..\assets\plugin-icon.png">
-      <LogicalName>plugin-icon.png</LogicalName>
-    </EmbeddedResource>
-  </ItemGroup>
+  <!-- No icon is embedded in this assembly. ReportGenerator lives in the dashboard
+       classlib and resolves its icon via GetExecutingAssembly(), i.e. out of
+       Dashboard.dll; this assembly reads no embedded resources at all, and NINA's
+       plugin loader does not look for an embedded icon either. The ~600 KB embed
+       that used to sit here was pure dead weight in the shipped plugin DLL. -->
 
   <ItemGroup>
     <ProjectReference Include="..\NINA.Plugin.NightSummary.Dashboard\NINA.Plugin.NightSummary.Dashboard.csproj" />
@@ -80,8 +77,29 @@
     </None>
   </ItemGroup>
 
-  <Target Name="PostBuildLinux" AfterTargets="PostBuildEvent">
-    <Exec Command="mkdir -p $HOME/.local/share/NINA/Plugins/3.0.0/NightSummary" />
-    <Exec Command="cp $(TargetPath) $HOME/.local/share/NINA/Plugins/3.0.0/NightSummary/" />
+  <!--
+    The Dashboard project reads the session database with Microsoft.Data.Sqlite, which PINS does not
+    bundle, and a library build does not copy package files into bin/. Copy its managed assemblies in the
+    restored versions, or every dashboard query throws FileNotFoundException.
+
+    The native library is left out on purpose: PINS ships libe_sqlite3.so for System.Data.SQLite, and
+    SQLitePCLRaw finds that one. A copy in the plugin folder would be loaded next to it, and two SQLite
+    libraries in one process lose each other's locks on the same database file.
+  -->
+  <Target Name="CopyMicrosoftDataSqlite" AfterTargets="CopyFilesToOutputDirectory" DependsOnTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <_SqliteRuntime Include="@(RuntimeCopyLocalItems)" Condition="'%(NuGetPackageId)' == 'Microsoft.Data.Sqlite.Core' or $([System.String]::Copy('%(NuGetPackageId)').StartsWith('SQLitePCLRaw.'))" />
+    </ItemGroup>
+    <Error Condition="'@(_SqliteRuntime->Count())' != '4'" Text="Expected Microsoft.Data.Sqlite and three SQLitePCLRaw assemblies, found: @(_SqliteRuntime->'%(Filename)')" />
+    <Copy SourceFiles="@(_SqliteRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- For local development only; the PINS package takes the build output. -->
+  <Target Name="PostBuildLinux" AfterTargets="PostBuildEvent" DependsOnTargets="CopyMicrosoftDataSqlite" Condition="'$(SkipPluginDeployment)' != 'true'">
+    <ItemGroup>
+      <_DeployFile Include="$(TargetPath);$(TargetDir)NINA.Plugin.NightSummary.Dashboard.dll;$(TargetDir)Microsoft.Data.Sqlite.dll;$(TargetDir)SQLitePCLRaw.*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_DeployFile)" DestinationFolder="$(HOME)/.local/share/NINA/Plugins/3.0.0/NightSummary" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(TargetDir)Assets/demo-nightsummary.sqlite" DestinationFolder="$(HOME)/.local/share/NINA/Plugins/3.0.0/NightSummary/Assets" SkipUnchangedFiles="true" />
   </Target>
 </Project>
